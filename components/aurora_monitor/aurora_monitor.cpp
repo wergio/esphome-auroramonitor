@@ -174,10 +174,11 @@ static void civil_from_days(int32_t z, int32_t *year, uint32_t *month) {
   *year = (int32_t) yoe + era * 400 + (m <= 2 ? 1 : 0);
 }
 
-// Index of the week (starting on Monday) for a number of days since 1970-01-01.
+// Index of the week for a number of days since 1970-01-01. The inverter starts
+// its week on Sunday: it reports a weekly energy of zero on Sunday morning.
 static int32_t week_from_days(int32_t z) {
-  // 1970-01-01 was a Thursday.
-  return (z + 3) / 7;
+  // 1970-01-01 was a Thursday, four days after Sunday 1969-12-28.
+  return (z + 4) / 7;
 }
 
 void AuroraMonitor::add_inverter(uint8_t address, const std::string &prefix, uint8_t mppt_inputs) {

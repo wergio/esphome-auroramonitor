@@ -225,7 +225,7 @@ When an inverter stops answering (normally when it switches off in the evening),
 The inverter resets its own counters, but it is off at midnight and cannot report it. So the component resets the values itself when a period ends while the inverter is off:
 
 - every day: `cumulated_energy_today` and `power_peak_today`
-- every Monday: `cumulated_energy_week`
+- every Sunday: `cumulated_energy_week` (the inverter's week starts on Sunday)
 - every first of the month: `cumulated_energy_month`
 - every first of January: `cumulated_energy_year`
 
