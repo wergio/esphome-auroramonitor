@@ -227,9 +227,10 @@ void AuroraMonitor::setup() {
     if (inv.alarms_pref.load(&saved_alarms) && saved_alarms.size <= ALARM_HISTORY_SIZE) {
       memcpy(inv.alarm_history, saved_alarms.codes, sizeof(inv.alarm_history));
       inv.alarm_history_size = saved_alarms.size;
-      if (inv.alarm_history_size > 0)
-        this->publish_alarm_history_(inv);
     }
+    // An empty history shows "None" at once, instead of unknown until the
+    // inverter switches on.
+    this->publish_alarm_history_(inv);
   }
   this->setup_ms_ = millis();
   // Values whose period may be over wait for the clock.
