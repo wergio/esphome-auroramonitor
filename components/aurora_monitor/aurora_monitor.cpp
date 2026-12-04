@@ -31,6 +31,14 @@ static const uint32_t RESET_PULSE_MS = 2000;
 // How long to wait at boot for the clock before restoring the saved values
 // without checking whether their day, week, month or year is over.
 static const uint32_t RESTORE_WAIT_MS = 60000;
+// State requests an inverter must leave unanswered after a boot before its
+// saved values are published: more than one, so that a single lost answer
+// from an inverter that is on does not publish values older than its own.
+static const uint8_t RESTORE_MISSED_PROBES = 2;
+// How much a weekly, monthly or yearly energy counter may exceed the energy
+// of the day on the first day of its period: the counters are read a few
+// seconds apart while the inverter keeps producing.
+static const float STALE_PERIOD_TOLERANCE_WH = 100.0f;
 
 // Command of each InverterExtra request.
 // How each InverterExtra is requested.
@@ -181,6 +189,25 @@ static int32_t week_from_days(int32_t z) {
   return (z + 4) / 7;
 }
 
+// Whether the period of a weekly, monthly or yearly energy counter starts on a
+// day, given as days since 1970-01-01.
+static bool period_starts_on(InverterReading reading, int32_t day) {
+  int32_t year, previous_year;
+  uint32_t month, previous_month;
+  civil_from_days(day, &year, &month);
+  civil_from_days(day - 1, &previous_year, &previous_month);
+  switch (reading) {
+    case READING_ENERGY_WEEK:
+      return week_from_days(day) != week_from_days(day - 1);
+    case READING_ENERGY_MONTH:
+      return month != previous_month;
+    case READING_ENERGY_YEAR:
+      return year != previous_year;
+    default:
+      return false;
+  }
+}
+
 void AuroraMonitor::add_inverter(uint8_t address, const std::string &prefix, uint8_t mppt_inputs) {
   Inverter inv;
   inv.address = address;
@@ -213,6 +240,10 @@ void AuroraMonitor::setup() {
       inv.needed[READING_POWER_IN_1] = inv.needed[READING_POWER_IN_2] = true;
     if (inv.efficiency != nullptr)
       inv.needed[READING_GRID_POWER] = true;
+    // The energy of the day is needed to check the weekly, monthly and yearly
+    // counters on the first day of their period.
+    if (inv.needed[READING_ENERGY_WEEK] || inv.needed[READING_ENERGY_MONTH] || inv.needed[READING_ENERGY_YEAR])
+      inv.needed[READING_ENERGY_TODAY] = true;
     // A single-input inverter has nothing to report on channel 2.
     if (inv.mppt_inputs == 1)
       inv.needed[READING_V_IN_2] = inv.needed[READING_I_IN_2] = inv.needed[READING_POWER_IN_2] = false;
@@ -233,8 +264,6 @@ void AuroraMonitor::setup() {
     this->publish_alarm_history_(inv);
   }
   this->setup_ms_ = millis();
-  // Values whose period may be over wait for the clock.
-  this->check_day_change_();
 
   this->next_action_ms_ = millis() + SERIAL_SETTLE_MS;
 }
@@ -352,6 +381,8 @@ void AuroraMonitor::on_probe_done_(Inverter &inv, bool ok) {
   if (ok) {
     if (!inv.connected) {
       inv.connected = true;
+      // Its own values are more recent than those saved before the reboot.
+      inv.restore_pending = false;
       ESP_LOGI(TAG, "Inverter %s (address %u) connected", inv.name.c_str(), inv.address);
       publish_(inv.connection_status, STATUS_CONNECTED);
       // At boot and every morning: read the information, clock and alarms.
@@ -406,6 +437,11 @@ void AuroraMonitor::on_probe_done_(Inverter &inv, bool ok) {
     this->save_values_(inv);
   } else {
     ESP_LOGD(TAG, "Inverter %s (address %u) not responding", inv.name.c_str(), inv.address);
+    if (inv.restore_pending) {
+      if (inv.missed_probes < RESTORE_MISSED_PROBES)
+        inv.missed_probes++;
+      this->try_restore_values_(inv);
+    }
   }
 
   ABBAurora::disconnect();
@@ -422,9 +458,11 @@ void AuroraMonitor::on_reading_done_(Inverter &inv, bool ok) {
     // Not published: Home Assistant keeps the previous state.
     ESP_LOGD(TAG, "Inverter %s: reading %u discarded (%f, global state %u)", inv.name.c_str(), this->reading_index_,
              value, this->inverter_.DSP.GlobalState);
+  } else if (ok && this->is_stale_period_value_(inv, reading, value)) {
+    ESP_LOGD(TAG, "Inverter %s: reading %u discarded (%.0f Wh on the first day of its period, today %.0f Wh)",
+             inv.name.c_str(), this->reading_index_, value, inv.last_values[READING_ENERGY_TODAY]);
   } else if (ok) {
     inv.last_values[reading] = value;
-    inv.read_since_boot = true;
     publish_(inv.sensors[reading], value);
     if (reading == READING_POWER_IN_1) {
       this->power_in_1_ = value;
@@ -741,53 +779,59 @@ void AuroraMonitor::load_saved_values_(Inverter &inv) {
     ESP_LOGD(TAG, "Inverter %s: no saved values to restore", inv.name.c_str());
     return;
   }
-  inv.has_restored = true;
-  this->restore_pending_ = true;
-
-  // Lifetime values never reset: publish them straight away.
-  for (uint8_t s = 0; s < SAVED_READING_COUNT; s++) {
-    const InverterReading reading = SAVED_READINGS[s];
-    if (reading != READING_ENERGY_TOTAL && reading != READING_POWER_PEAK_MAX)
-      continue;
-    const float value = inv.restored.values[s];
-    if (std::isnan(value))
-      continue;
-    inv.last_values[reading] = value;
-    publish_(inv.sensors[reading], value);
-  }
+  // Published by try_restore_values_() once the inverter has shown it is off.
+  inv.restore_pending = true;
 }
 
-void AuroraMonitor::apply_restored_values_() {
-  this->restore_pending_ = false;
+void AuroraMonitor::try_restore_values_(Inverter &inv) {
+  if (!inv.restore_pending || inv.missed_probes < RESTORE_MISSED_PROBES)
+    return;
 
+  // Values whose period may be over wait for the clock, for a limited time.
   uint32_t today = 0;
   const bool date_known = this->current_day_(&today);
+  if (!date_known && millis() - this->setup_ms_ < RESTORE_WAIT_MS)
+    return;
   if (!date_known)
     ESP_LOGW(TAG, "Current date unknown, restoring saved values without checking their date");
+  inv.restore_pending = false;
 
-  for (Inverter &inv : this->inverters_) {
-    // Nothing saved, or already read since boot: the inverter values are more recent.
-    if (!inv.has_restored || inv.connected || inv.read_since_boot)
-      continue;
-
-    for (uint8_t s = 0; s < SAVED_READING_COUNT; s++) {
-      const float value = inv.restored.values[s];
-      if (!std::isnan(value))
-        inv.last_values[SAVED_READINGS[s]] = value;
-    }
-    inv.values_day = inv.restored.day;
-
-    if (date_known && inv.values_day != 0 && inv.values_day != today) {
-      this->reset_period_values_(inv, inv.values_day, today);
-      inv.values_day = today;
-    }
-
-    for (InverterReading reading : SAVED_READINGS) {
-      if (!std::isnan(inv.last_values[reading]))
-        publish_(inv.sensors[reading], inv.last_values[reading]);
-    }
-    ESP_LOGI(TAG, "Inverter %s: restored saved energy counters and power peaks", inv.name.c_str());
+  for (uint8_t s = 0; s < SAVED_READING_COUNT; s++) {
+    const float value = inv.restored.values[s];
+    if (!std::isnan(value))
+      inv.last_values[SAVED_READINGS[s]] = value;
   }
+  inv.values_day = inv.restored.day;
+
+  if (date_known && inv.values_day != 0 && inv.values_day != today) {
+    this->reset_period_values_(inv, inv.values_day, today);
+    inv.values_day = today;
+  }
+
+  for (InverterReading reading : SAVED_READINGS) {
+    if (!std::isnan(inv.last_values[reading]))
+      publish_(inv.sensors[reading], inv.last_values[reading]);
+  }
+  ESP_LOGI(TAG, "Inverter %s: restored saved energy counters and power peaks", inv.name.c_str());
+}
+
+// On the first day of its period a weekly, monthly or yearly counter can only
+// hold the energy of the day. Yet in its first answers after switching on, the
+// inverter may still report the total of the period that has ended, and reset
+// it only a few minutes later (seen on the 1st of the month): that total would
+// undo the reset made at midnight and come back to zero shortly after.
+bool AuroraMonitor::is_stale_period_value_(const Inverter &inv, InverterReading reading, float value) {
+  if (reading != READING_ENERGY_WEEK && reading != READING_ENERGY_MONTH && reading != READING_ENERGY_YEAR)
+    return false;
+  // Read just before in the same cycle (or reset at midnight).
+  const float today_energy = inv.last_values[READING_ENERGY_TODAY];
+  if (std::isnan(today_energy) || value <= today_energy + STALE_PERIOD_TOLERANCE_WH)
+    return false;
+  uint32_t today;
+  if (!this->current_day_(&today))
+    return false;
+  // Day numbers are stored as days since 1970-01-01 plus one.
+  return period_starts_on(reading, (int32_t) today - 1);
 }
 
 bool AuroraMonitor::current_day_(uint32_t *day) {
@@ -802,18 +846,15 @@ void AuroraMonitor::check_day_change_() {
   uint32_t today = 0;
   const bool date_known = this->current_day_(&today);
 
-  if (this->restore_pending_) {
-    if (date_known || millis() - this->setup_ms_ >= RESTORE_WAIT_MS)
-      this->apply_restored_values_();
-    return;
-  }
-
-  if (!date_known)
-    return;
-
   for (Inverter &inv : this->inverters_) {
+    // Saved values still waiting for the clock: restoring them also resets
+    // the periods that are over.
+    if (inv.restore_pending) {
+      this->try_restore_values_(inv);
+      continue;
+    }
     // While the inverter answers, its own counters are authoritative.
-    if (inv.connected || inv.values_day == 0 || inv.values_day == today)
+    if (!date_known || inv.connected || inv.values_day == 0 || inv.values_day == today)
       continue;
     this->reset_period_values_(inv, inv.values_day, today);
     inv.values_day = today;

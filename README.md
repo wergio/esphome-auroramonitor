@@ -218,7 +218,7 @@ When an inverter stops answering (for example at night, when it switches off), i
 
 ### Values kept across reboots
 
-When an inverter stops answering (normally when it switches off in the evening), the component saves its energy counters and power peaks to flash, and publishes them again at boot. If the device restarts at night, Home Assistant keeps showing the energy produced instead of *unknown* until the inverter wakes up. Saving only at that moment means one or two flash writes a day.
+When an inverter stops answering (normally when it switches off in the evening), the component saves its energy counters and power peaks to flash, and publishes them again after a reboot if the inverter does not answer. If the device restarts at night, Home Assistant keeps showing the energy produced instead of *unknown* until the inverter wakes up. If it restarts while the inverter is on, the saved values are older than the inverter's own and are not published, so that the counters do not go back and forth (Home Assistant would count a drop of a counter as a reset, and the energy that follows twice). Saving only at that moment means one or two flash writes a day.
 
 ### New day, week, month and year
 
@@ -229,7 +229,9 @@ The inverter resets its own counters, but it is off at midnight and cannot repor
 - every first of the month: `cumulated_energy_month`
 - every first of January: `cumulated_energy_year`
 
-The saved values carry the date they refer to, so the same check applies after a reboot: at boot the period values wait for the clock to be synchronised (at most one minute) and are then restored, or reset if their period is over. Lifetime values (`cumulated_energy_total`, `power_peak_max`) are restored immediately. When the inverter wakes up, its own counters replace these values.
+The saved values carry the date they refer to, so the same check applies after a reboot: they are restored once the inverter has left two state requests unanswered and the clock is synchronised (the component waits for it at most one minute), with the values whose period is over reset. When the inverter wakes up, its own counters replace these values.
+
+In its first answers after switching on, the inverter may still report the weekly, monthly or yearly energy of the period that has just ended, and reset it a few minutes later (seen on the first of the month). On the first day of a period these counters can only hold the energy of the day, so a value above it (by more than 100 Wh) is discarded and the counter stays at zero until the inverter resets it.
 
 ### Resetting the RS485 adapter
 

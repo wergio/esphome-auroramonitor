@@ -121,10 +121,14 @@ struct Inverter {
   // Used to reset the daily, weekly, monthly and yearly values when the
   // period changes while the inverter is off.
   uint32_t values_day{0};
-  bool read_since_boot{false};
   ESPPreferenceObject saved_values_pref;
-  SavedValues restored{};  // values loaded at boot
-  bool has_restored{false};
+  // Values loaded at boot. They are published only if the inverter does not
+  // answer (e.g. a reboot at night): while it answers, its own values are
+  // more recent, and publishing the saved ones first would make the energy
+  // counters go back and forth.
+  SavedValues restored{};
+  bool restore_pending{false};
+  uint8_t missed_probes{0};  // state requests without answer since boot
 };
 
 class AuroraMonitor : public PollingComponent {
@@ -214,7 +218,8 @@ class AuroraMonitor : public PollingComponent {
   void next_inverter_(uint32_t delay_ms);
   void clear_instant_values_(Inverter &inverter);
   void load_saved_values_(Inverter &inverter);
-  void apply_restored_values_();
+  void try_restore_values_(Inverter &inverter);
+  bool is_stale_period_value_(const Inverter &inverter, InverterReading reading, float value);
   void save_values_(Inverter &inverter);
   bool current_day_(uint32_t *day);
   void check_day_change_();
@@ -257,7 +262,6 @@ class AuroraMonitor : public PollingComponent {
   uint32_t response_max_ms_{0};
 
   // Saved values loaded at boot wait for the clock before being published.
-  bool restore_pending_{false};
   uint32_t setup_ms_{0};
   time::RealTimeClock *time_{nullptr};
 };
